@@ -33,6 +33,7 @@ pub fn SquareTree(
         staged_ids: []ClientId, // client IDs in insertion order
         staged_vols: []Volume, // volumes in insertion order
         staged_indexes: []CurveIndex, // leaf indexes in insertion order
+        bucket_order: []StartIndex, // staged positions grouped by bucket (used by buildParallel)
         scratch_buf: []CurveIndex, // heap-allocated memory mutated in query methods
 
         pub const Error = error{
@@ -57,14 +58,18 @@ pub fn SquareTree(
         const StartIndex = u24; // Offset into leaf_vols/leaf_ids
         const VolIndex = struct { leaf: CurveIndex, offset: DataIndex }; // locates a stored volume
         const max_ring_size: usize = 4 * math.sqrt(num_leaves); // limits neighbourhood query growth
-        const bv_top_lvl: u4 = blk: { // highest level where update computes bvs in parallel
-            var lvl: u4 = depth - 1;
-            while (lvl > 0 and nodes_in_level[lvl - 1] >= update_bv_min_part_nodes) lvl -= 1;
-            break :blk lvl;
-        };
+        // buildParallel splits leaves into equal-sized buckets that can be sorted independently.
+        const num_buckets = @min(num_leaves, max_sort_buckets);
+        const leaves_per_bucket = num_leaves / num_buckets;
+        const bucket_shift = math.log2(leaves_per_bucket);
+        const BucketOffsets = [num_buckets]StartIndex;
 
         // Tunable params below: current config tested on Ryzen 9700X
-        const max_idx_workers = 4;
+        const max_sort_buckets = 256; // must be a power of two
+        const max_sort_workers = 16;
+        const min_build_cost_per_worker = 2048; // measured in volumes
+        const min_parallel_build_cost = 16_384; // cheaper trees are built serially
+        const leaves_per_vol_cost = 4; // number of leaves that cost as much to build as a volume
         const query_part_sizer: para.PartitionSizer = .{
             .min_tasks_per_part = 4,
             .min_parts_per_worker = 1,
@@ -72,8 +77,6 @@ pub fn SquareTree(
         };
         const query_worker_buf_bytes = 16 * 1024; // stack-allocated bytes for each worker
         const query_worker_buf_pair_len = query_worker_buf_bytes / @sizeOf([2]ClientId);
-        const update_bv_min_part_nodes = 64; // fewest nodes worth splitting across workers
-        const update_bv_parts_per_worker = 4;
         const Self = @This();
 
         pub fn init(
@@ -110,6 +113,9 @@ pub fn SquareTree(
             const staged_indexes = try allocator.alloc(CurveIndex, max_capacity);
             errdefer allocator.free(staged_indexes);
 
+            const bucket_order = try allocator.alloc(StartIndex, max_capacity);
+            errdefer allocator.free(bucket_order);
+
             // scratch buffer scales with number of workers (will be divided in parallel methods)
             const cpus: u16 = @truncate(@max(1, (try std.Thread.getCpuCount()) -| 1));
             const max_workers = if (max_async_workers > 0) @min(max_async_workers, cpus) else cpus;
@@ -126,6 +132,7 @@ pub fn SquareTree(
                 .staged_ids = staged_ids,
                 .staged_vols = staged_vols,
                 .staged_indexes = staged_indexes,
+                .bucket_order = bucket_order,
                 .scratch_buf = scratch,
             };
         }
@@ -133,6 +140,7 @@ pub fn SquareTree(
         pub fn deinit(self: *Self, allocator: Allocator) void {
             for (self.node_bvs) |v| allocator.free(v);
             allocator.free(self.scratch_buf);
+            allocator.free(self.bucket_order);
             allocator.free(self.staged_indexes);
             allocator.free(self.staged_ids);
             allocator.free(self.staged_vols);
@@ -160,48 +168,10 @@ pub fn SquareTree(
         /// Sorts staged volumes into their final positions, then updates all nodes' BVs.
         /// Single-threaded but not thread-safe.
         pub fn build(self: *Self) !void {
-            var idx_iter = AtomicRangeIter.init(0, self.num_volumes, 1);
-            self.indexStagedVolumes(&idx_iter, &self.max_half_extent);
+            self.max_half_extent = self.indexStagedVolumes(0, self.num_volumes);
             try self.countSortStagedVolumes();
-            var range_iter = AtomicRangeIter.init(0, nodes_in_level[0], 1);
-            self.updateSubtreeBvsWorker(0, &range_iter);
-            self.bounds_valid = true;
-        }
-
-        /// Sorts staged volumes into their final positions, then updates all nodes' BVs.
-        /// Does work in parallel if the io implementation supports it; not thread-safe.
-        pub fn buildParallel(self: *Self, io: Io) !void {
-            var group: Io.Group = .init;
-            errdefer group.cancel(io);
-
-            // first index points and update max-half-extent (if compressed)
-            const index_workers = @min(max_idx_workers, self.max_async_workers);
-            var worker_mhes: [max_idx_workers]Vec2f = undefined;
-            var idx_iter = AtomicRangeIter.init(0, self.num_volumes, index_workers);
-            for (0..index_workers) |i| {
-                const args = .{ self, &idx_iter, &worker_mhes[i] };
-                group.async(io, indexStagedVolumes, args);
-            }
-            try group.await(io);
-            var mhe: Vec2f = @splat(0);
-            for (0..index_workers) |i| mhe = @max(mhe, worker_mhes[i]);
-            self.max_half_extent = mhe;
-
-            // sort and scatter (haven't succeeded in making a faster parallel implementation)
-            try self.countSortStagedVolumes();
-
-            const bv_top_nodes = nodes_in_level[bv_top_lvl];
-            const target_parts = update_bv_parts_per_worker * @as(usize, self.max_async_workers);
-            const parts = @min(bv_top_nodes, math.ceilPowerOfTwoAssert(usize, target_parts));
-            const workers = @min(self.max_async_workers, parts);
-            var range_iter = AtomicRangeIter.init(0, bv_top_nodes, parts);
-            // build lower levels' bounding volumes updated in parallel
-            for (0..workers) |_| {
-                group.async(io, updateSubtreeBvsWorker, .{ self, bv_top_lvl, &range_iter });
-            }
-            try group.await(io);
-            // build upper levels' bounding volumes serially
-            var lvl = bv_top_lvl;
+            self.updateLeafBvs(0, num_leaves, self.leaf_starts[num_leaves]);
+            var lvl: u4 = depth - 1;
             while (lvl > 0) {
                 lvl -= 1;
                 self.updateLevelBvs(lvl, 0, nodes_in_level[lvl]);
@@ -209,22 +179,157 @@ pub fn SquareTree(
             self.bounds_valid = true;
         }
 
-        // Indexes a range of staged volumes and computes their max half extent
-        fn indexStagedVolumes(self: *Self, range_iter: *AtomicRangeIter, max_half_ext: *Vec2f) void {
+        /// Sorts staged volumes into their final positions, then updates all nodes' BVs.
+        /// Produces exactly the same tree as `build`.
+        /// Does work in parallel if the io implementation supports it; not thread-safe.
+        pub fn buildParallel(self: *Self, io: Io) !void {
+            const num_vols = self.num_volumes;
+            const max_workers = @min(max_sort_workers, self.max_async_workers);
+            const cost = num_vols + num_leaves / leaves_per_vol_cost;
+            const workers = @min(max_workers, cost / min_build_cost_per_worker);
+            if (cost < min_parallel_build_cost or workers < 2) return self.build();
+            var group: Io.Group = .init;
+            errdefer group.cancel(io);
+
+            // index volumes and count how many each worker's range adds to each bucket
+            var worker_offsets: [max_sort_workers]BucketOffsets = undefined;
+            var worker_mhes: [max_sort_workers]Vec2f = undefined;
+            for (0..workers) |i| {
+                const start = num_vols * i / workers;
+                const end = num_vols * (i + 1) / workers;
+                const args = .{ self, start, end, &worker_offsets[i], &worker_mhes[i] };
+                group.async(io, indexAndCountBuckets, args);
+            }
+            try group.await(io);
             var mhe: Vec2f = @splat(0);
-            while (range_iter.next()) |r| {
-                for (r.start..r.end) |i| {
-                    const v = self.staged_vols[i];
-                    const leaf_index = self.indexer.getLeafIndexForPoint(v.getCentre());
-                    self.staged_indexes[i] = leaf_index;
-                    if (compressed) {
-                        const bb = v.getBoundingBox();
-                        const he = calc.scaledVec(0.5, @as(Vec2f, bb.max) - @as(Vec2f, bb.min));
-                        mhe = @max(mhe, he);
+            for (worker_mhes[0..workers]) |worker_mhe| mhe = @max(mhe, worker_mhe);
+            self.max_half_extent = mhe;
+
+            // convert counts to offsets; ordering by bucket, then worker keeps the sort stable
+            var bucket_starts: [num_buckets + 1]StartIndex = undefined;
+            var offset: StartIndex = 0;
+            for (0..num_buckets) |bucket| {
+                bucket_starts[bucket] = offset;
+                for (worker_offsets[0..workers]) |*offsets| {
+                    const count = offsets[bucket];
+                    offsets[bucket] = offset;
+                    offset += count;
+                }
+            }
+            bucket_starts[num_buckets] = offset;
+
+            // group staged positions by bucket
+            for (0..workers) |i| {
+                const start = num_vols * i / workers;
+                const end = num_vols * (i + 1) / workers;
+                group.async(io, scatterToBuckets, .{ self, start, end, &worker_offsets[i] });
+            }
+            try group.await(io);
+
+            // sort each bucket's volumes by leaf, and build the BVs that lie entirely within it
+            var bucket_iter = AtomicRangeIter.init(0, num_buckets, num_buckets);
+            var leaf_overflow: std.atomic.Value(bool) = .init(false);
+            for (0..workers) |_| {
+                const args = .{ self, &bucket_iter, &bucket_starts, &leaf_overflow };
+                group.async(io, buildBucketsWorker, args);
+            }
+            try group.await(io);
+            self.leaf_starts[num_leaves] = offset;
+            if (leaf_overflow.load(.monotonic)) return Error.LeafCapacityExceeded;
+
+            // build upper levels' bounding volumes serially
+            var lvl: u4 = depth - 1;
+            while (lvl > 0) {
+                lvl -= 1;
+                if (nodes_in_level[lvl] < num_buckets) {
+                    self.updateLevelBvs(lvl, 0, nodes_in_level[lvl]);
+                }
+            }
+            self.bounds_valid = true;
+        }
+
+        // Indexes a range of staged volumes and returns their max half extent (if compressed)
+        fn indexStagedVolumes(self: *Self, start: usize, end: usize) Vec2f {
+            var mhe: Vec2f = @splat(0);
+            for (self.staged_vols[start..end], self.staged_indexes[start..end]) |v, *leaf_index| {
+                leaf_index.* = self.indexer.getLeafIndexForPoint(v.getCentre());
+                if (compressed) {
+                    const bb = v.getBoundingBox();
+                    const he = calc.scaledVec(0.5, @as(Vec2f, bb.max) - @as(Vec2f, bb.min));
+                    mhe = @max(mhe, he);
+                }
+            }
+            return mhe;
+        }
+
+        /// Indexes a range of staged volumes and counts how many belong to each bucket.
+        fn indexAndCountBuckets(
+            self: *Self,
+            start: usize,
+            end: usize,
+            bucket_counts: *BucketOffsets,
+            max_half_ext: *Vec2f,
+        ) void {
+            max_half_ext.* = self.indexStagedVolumes(start, end);
+            var counts: BucketOffsets = @splat(0);
+            for (self.staged_indexes[start..end]) |i| counts[i >> bucket_shift] += 1;
+            bucket_counts.* = counts;
+        }
+
+        /// Writes the positions of a range of staged volumes to their buckets in bucket_order.
+        fn scatterToBuckets(
+            self: *Self,
+            start: usize,
+            end: usize,
+            bucket_offsets: *const BucketOffsets,
+        ) void {
+            var cursors = bucket_offsets.*;
+            for (self.staged_indexes[start..end], start..) |leaf_index, i| {
+                const cursor = &cursors[leaf_index >> bucket_shift];
+                self.bucket_order[cursor.*] = @intCast(i);
+                cursor.* += 1;
+            }
+        }
+
+        /// Counting-sorts the volumes in each bucket by leaf, then updates the bucket's BVs.
+        fn buildBucketsWorker(
+            self: *Self,
+            bucket_iter: *AtomicRangeIter,
+            bucket_starts: *const [num_buckets + 1]StartIndex,
+            leaf_overflow: *std.atomic.Value(bool),
+        ) void {
+            while (bucket_iter.next()) |range| {
+                for (range.start..range.end) |bucket| {
+                    const order = self.bucket_order[bucket_starts[bucket]..bucket_starts[bucket + 1]];
+                    const first_leaf = bucket * leaves_per_bucket;
+                    var cursors: [leaves_per_bucket]StartIndex = @splat(0);
+                    for (order) |i| cursors[self.staged_indexes[i] - first_leaf] += 1;
+                    var offset = bucket_starts[bucket];
+                    for (&cursors, self.leaf_starts[first_leaf..][0..leaves_per_bucket]) |*cursor, *start| {
+                        const count = cursor.*;
+                        if (count > math.maxInt(DataIndex)) leaf_overflow.store(true, .monotonic);
+                        start.* = offset;
+                        cursor.* = offset;
+                        offset += count;
+                    }
+                    for (order) |i| {
+                        const cursor = &cursors[self.staged_indexes[i] - first_leaf];
+                        self.leaf_vols[cursor.*] = self.staged_vols[i];
+                        self.leaf_ids[cursor.*] = self.staged_ids[i];
+                        cursor.* += 1;
+                    }
+                    // NOTE: the next bucket's worker sets the end of this bucket's last leaf, so
+                    // it can't be read from leaf_starts here.
+                    self.updateLeafBvs(first_leaf, leaves_per_bucket, bucket_starts[bucket + 1]);
+                    var lvl: u4 = depth - 1;
+                    while (lvl > 0) {
+                        lvl -= 1;
+                        if (nodes_in_level[lvl] < num_buckets) break;
+                        const nodes_per_bucket = nodes_in_level[lvl] / num_buckets;
+                        self.updateLevelBvs(lvl, bucket * nodes_per_bucket, nodes_per_bucket);
                     }
                 }
             }
-            max_half_ext.* = mhe;
         }
 
         /// counts, sorts, and stores staged volumes into leaf_vols in leaf_starts.
@@ -272,26 +377,15 @@ pub fn SquareTree(
             }
         }
 
-        /// Computes leaf and ancestor BVs up until the top_lvl.
-        fn updateSubtreeBvsWorker(self: *const Self, top_lvl: u4, range_iter: *AtomicRangeIter) void {
-            const leaf_bvs = self.node_bvs[depth - 1];
-            const num_leaf_succs = Indexer.getNumberLeafSuccessors(@truncate(top_lvl));
-            // leaf BVs must be computed first
-            while (range_iter.next()) |range| {
-                const num_subtrees = range.end - range.start;
-                for (range.start * num_leaf_succs..range.end * num_leaf_succs) |i| {
-                    var box = vol.empty_box;
-                    for (self.leaf_vols[self.leaf_starts[i]..self.leaf_starts[i + 1]]) |v| {
-                        box = vol.getBoundingBox(box, v);
-                    }
-                    leaf_bvs[i] = box;
-                }
-                var lvl: u4 = depth - 1;
-                while (lvl > top_lvl) {
-                    lvl -= 1;
-                    const scale = nodes_in_level[lvl] / nodes_in_level[top_lvl];
-                    self.updateLevelBvs(lvl, range.start * scale, num_subtrees * scale);
-                }
+        /// Fits BVs around the volumes in count leaves, given where the last leaf's volumes end.
+        fn updateLeafBvs(self: *const Self, first: usize, count: usize, vols_end: StartIndex) void {
+            var start = self.leaf_starts[first];
+            for (self.node_bvs[depth - 1][first..][0..count], 1..) |*bv, i| {
+                const end = if (i < count) self.leaf_starts[first + i] else vols_end;
+                var box = vol.empty_box;
+                for (self.leaf_vols[start..end]) |v| box = vol.getBoundingBox(box, v);
+                bv.* = box;
+                start = end;
             }
         }
 
@@ -928,4 +1022,70 @@ test "tree occupancy counts are accurate" {
         sum_top_occupancy += occupancy_i;
     }
     try testing.expectEqual(test_capacity, sum_top_occupancy);
+}
+
+test "parallel build matches serial build" {
+    const seed = test_utils.getClockBasedRngSeed(testing.io);
+    var prng = std.Random.DefaultPrng.init(seed);
+    errdefer test_utils.printErrorMessageForRandomSeed(seed);
+    const random = prng.random();
+    const capacity = 40_000;
+    const balls = try test_alloc.alloc(Ball2f, capacity);
+    defer test_alloc.free(balls);
+    const ids = try test_alloc.alloc(u32, capacity);
+    defer test_alloc.free(ids);
+    for (ids, 0..) |*id, i| id.* = @intCast(i);
+
+    inline for (.{
+        Indexer2f(.Morton4, 1), // fewer leaves than sort buckets
+        Indexer2f(.Morton64, 1),
+        Indexer2f(.Morton128, 3),
+        Indexer2f(.Morton256, 1),
+        Indexer2f(.Morton256, 8),
+        Indexer2f(.Zigzag64, 2),
+        Indexer2f(.Spring256, 1),
+    }) |Indexer| {
+        const Tree = SquareTree(Indexer, Ball2f, u32);
+        var serial = try Tree.init(test_alloc, .{ -4, -4 }, .{ 4, 4 }, capacity, 8);
+        defer serial.deinit(test_alloc);
+        var parallel = try Tree.init(test_alloc, .{ -4, -4 }, .{ 4, 4 }, capacity, 8);
+        defer parallel.deinit(test_alloc);
+        // includes counts on both sides of the threshold for building in parallel
+        for ([_]usize{ 0, 1, 5, 1000, 20_011, capacity }) |n| {
+            for (balls[0..n]) |*ball| ball.* = .{
+                .centre = .{ 1.5 * random.floatNorm(f32), 1.5 * random.floatNorm(f32) },
+                .radius = 0.1 * random.float(f32),
+            };
+            serial.clear();
+            try serial.add(balls[0..n], ids[0..n]);
+            try serial.build();
+            parallel.clear();
+            try parallel.add(balls[0..n], ids[0..n]);
+            try parallel.buildParallel(testing.io);
+            try testing.expectEqual(serial.max_half_extent, parallel.max_half_extent);
+            try testing.expectEqualSlices(Tree.StartIndex, serial.leaf_starts, parallel.leaf_starts);
+            try testing.expectEqualSlices(u32, serial.leaf_ids[0..n], parallel.leaf_ids[0..n]);
+            try testing.expectEqualSlices(Ball2f, serial.leaf_vols[0..n], parallel.leaf_vols[0..n]);
+            for (serial.node_bvs, parallel.node_bvs) |expected, actual| {
+                try testing.expectEqualSlices(Box2f, expected, actual);
+            }
+        }
+    }
+}
+
+test "overfull leaf returns a capacity error" {
+    const Tree = SquareTree(Indexer2f(.Morton64, 1), Ball2f, u32);
+    const count = math.maxInt(u16) + 1;
+    var tree = try Tree.init(test_alloc, .{ 0, 0 }, .{ 1, 1 }, count, 4);
+    defer tree.deinit(test_alloc);
+    const balls = try test_alloc.alloc(Ball2f, count);
+    defer test_alloc.free(balls);
+    @memset(balls, .{ .centre = .{ 0.5, 0.5 }, .radius = 0.1 });
+    const ids = try test_alloc.alloc(u32, count);
+    defer test_alloc.free(ids);
+    @memset(ids, 0);
+    try tree.add(balls, ids);
+    try testing.expectError(error.LeafCapacityExceeded, tree.build());
+    try testing.expectError(error.LeafCapacityExceeded, tree.buildParallel(testing.io));
+    try testing.expectError(error.TreeNotBuilt, tree.getMaxLeafOccupancy());
 }
